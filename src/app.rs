@@ -67,7 +67,10 @@ impl MyMacApp {
 
 impl eframe::App for MyMacApp {
     /// 窗口隐藏时唯一仍会执行的入口：消费托盘 / 快捷键 / 采样事件并更新托盘。
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 兜底回收被丢弃的纹理 free（见 textures 模块）：必须在当 pass
+        // 产生新纹理增量之前执行，且每 pass 都跑（隐藏时 logic 仍执行）。
+        crate::textures::sweep(frame);
         // 主窗口隐藏时 ui() 不跑；覆盖层视口的每 pass 声明在这里兜底
         self.screenshot.declare(ctx);
         while let Ok(event) = self.receiver.try_recv() {

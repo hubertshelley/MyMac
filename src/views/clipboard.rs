@@ -60,7 +60,18 @@ impl ClipboardView {
     fn reload(&mut self, state: &ClipboardState) {
         self.items = state.items.lock().unwrap().clone();
         self.stale = false;
-        // 缩略图缓存跟随记录清理，避免纹理长期驻留
+        // 缩略图缓存跟随记录清理，避免纹理长期驻留；drop 前登记，
+        // 主窗口隐藏时 free 会被丢弃，由根视口 sweep 确定性回收。
+        let removed: Vec<egui::TextureId> = self
+            .thumbs
+            .iter()
+            .filter(|(id, _)| !self.items.iter().any(|i| i.id == **id))
+            .map(|(_, handle)| handle.id())
+            .collect();
+        if !removed.is_empty() {
+            let mut pending = crate::textures::pending_ids();
+            pending.extend(removed);
+        }
         self.thumbs
             .retain(|id, _| self.items.iter().any(|i| i.id == *id));
     }
@@ -312,6 +323,10 @@ impl ClipboardView {
             ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
             egui::TextureOptions::LINEAR,
         );
+        // 替换旧预览前先登记其纹理：旧句柄 drop 的 free 可能被丢弃。
+        if let Some(old) = &self.preview {
+            crate::textures::track(&old.handle);
+        }
         self.preview = Some(PreviewImage {
             size: [w as f32, h as f32],
             handle: texture,
@@ -365,6 +380,10 @@ impl ClipboardView {
                 });
             });
         if !open {
+            // drop 前登记：窗口关闭后本 pass 的 free 可能被丢弃。
+            if let Some(preview) = &self.preview {
+                crate::textures::track(&preview.handle);
+            }
             self.preview = None;
         }
     }
