@@ -15,6 +15,7 @@ mod nav;
 mod screenshot;
 mod state;
 mod task;
+mod textures;
 mod theme;
 mod tray;
 mod views;

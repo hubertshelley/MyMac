@@ -8,6 +8,12 @@
 //! - 覆盖层存在时再触发（F1 / 托盘）→ 重新抓屏替换会话（M5 新需求 2）
 //!
 //! 贴图（M6）：置顶小窗，拖动移动、滚轮缩放、双击 / Esc / 关闭按钮关闭、右键菜单；独立于覆盖层常驻。
+//!
+//! 纹理释放：`TextureHandle` drop 产生的 `textures_delta.free` 可能被
+//! eframe 整包丢弃（隐藏视口不 paint、surface 获取失败提前 return），
+//! 导致 GPU 纹理永久驻留。所有 drop 点先经 `crate::textures::track`
+//! 登记，根视口 `logic()` 每 pass 由 `textures::sweep` 在 wgpu
+//! `Renderer` 里确定性销毁，不依赖任何视口 paint 成功。
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -307,11 +313,10 @@ struct Overlay {
     pin_seq: u32,
     /// 重复触发截图时被替换的旧 tiles 暂存区。
     ///
-    /// `Tile::texture` 的 drop 只是把纹理 id 放进 `textures_delta.free`，
-    /// 该 delta 由下一个 pass 的渲染消费；eframe 对隐藏视口跳过
-    /// `paint_and_update_textures`，free 会被整包丢弃，纹理永久驻留。
-    /// 因此旧 tiles 不能在隐藏 pass 里 drop，必须暂存到覆盖层仍可见的
-    /// pass 中清除（见 `overlay_viewport`），让 free 被当场消费。
+    /// 旧 tiles 在 `start()`（主窗口隐藏视口的 logic）里产生，不能当场
+    /// drop：句柄 drop 虽会登记到 `crate::textures`，但旧纹理此刻仍是
+    /// 覆盖层正在显示的背景，sweep 会把它销毁导致黑屏。暂存到覆盖层
+    /// 可见 pass 开头先登记再 drop，下一帧 sweep 确定性回收。
     retired_tiles: Vec<Tile>,
     /// 会话序号：每次开始 / 结束截图递增，丢弃过期的 OCR 结果
     session: u64,
@@ -359,10 +364,15 @@ impl Overlay {
         self.ocr = OcrState::Idle;
         self.toast = None;
         self.session += 1;
-        // 本函数只在覆盖层视口自己的 ui 回调内被调用，此刻该视口仍可见
-        // （Visible(false) 命令要等本 pass 渲染完才被消费），本 pass 的
-        // paint 一定会执行并消费 textures_delta.free——在这里 drop 纹理
-        // 才能真正释放，放到隐藏 pass 里 free 会被 eframe 整包丢弃。
+        // 本函数只在覆盖层视口自己的 ui 回调内被调用，此刻该视口仍可见。
+        // drop 前先登记到 textures 登记表：本 pass 的 free 可能被 surface
+        // 失败整包丢弃，根视口 logic 的 sweep 会确定性回收（见 textures）。
+        crate::textures::track_many(
+            self.tiles
+                .iter()
+                .chain(self.retired_tiles.iter())
+                .filter_map(|t| t.texture.as_ref()),
+        );
         self.tiles.clear();
         self.windows.clear();
         self.retired_tiles.clear();
@@ -507,8 +517,9 @@ impl ScreenshotManager {
                 main_visible
             };
             // 旧 tiles 的纹理不能在这里 drop：start() 在主窗口（隐藏视口）
-            // 的 logic() 里执行，本 pass 不会消费 textures_delta.free。
-            // 暂存到 retired_tiles，等覆盖层下一帧可见 pass 里清除。
+            // 的 logic() 里执行，覆盖层仍在显示旧背景，sweep 会误伤。
+            // 暂存到 retired_tiles，等覆盖层下一帧可见 pass 开头先登记
+            // 再 drop（见 overlay_viewport），由 sweep 确定性回收。
             if !overlay.tiles.is_empty() {
                 let mut old = std::mem::take(&mut overlay.tiles);
                 overlay.retired_tiles.append(&mut old);
@@ -709,10 +720,15 @@ fn overlay_viewport(display_id: u32, state: &Arc<Mutex<Overlay>>, ui: &mut egui:
             if !overlay.visible {
                 return;
             }
-            // 覆盖层可见的 pass 里清除暂存的旧 tiles：此刻 paint 一定会
-            // 执行，TextureHandle drop 产生的 textures_delta.free 会被
-            // 当场消费，纹理真正释放。
+            // 覆盖层可见的 pass 开头清除暂存的旧 tiles：先登记再 drop，
+            // 本 pass 的 free 即使被丢弃，根视口 sweep 也会确定性回收。
             if !overlay.retired_tiles.is_empty() {
+                crate::textures::track_many(
+                    overlay
+                        .retired_tiles
+                        .iter()
+                        .filter_map(|t| t.texture.as_ref()),
+                );
                 overlay.retired_tiles.clear();
             }
             // 先提取本显示器的静态数据，避免与后续可变借用冲突
@@ -2182,7 +2198,15 @@ fn pin_viewport(pin_id: u32, state: &Arc<Mutex<Overlay>>, ui: &mut egui::Ui) {
         }
     }
     if close {
-        state.lock().unwrap().pins.retain(|p| p.id != pin_id);
+        // drop 前登记：贴图视口随即 Close，本 pass 的 free 可能被丢弃，
+        // 由根视口 sweep 确定性回收。
+        {
+            let mut overlay = state.lock().unwrap();
+            if let Some(pin) = overlay.pins.iter().find(|p| p.id == pin_id) {
+                crate::textures::track(&pin.texture);
+            }
+            overlay.pins.retain(|p| p.id != pin_id);
+        }
         diag(format!("贴图已关闭 id={pin_id}"));
         ctx.send_viewport_cmd_to(pin_viewport_id(pin_id), egui::ViewportCommand::Close);
     }
